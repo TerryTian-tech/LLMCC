@@ -37,7 +37,8 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 # 文件夹批量转换支持的文件类型（设置页类型勾选、文件夹扫描与覆盖检查
 # 共用，保持一致）
 _FOLDER_FILE_TYPES = ('txt', 'md', 'srt', 'ass', 'ssa', 'lrc',
-                      'doc', 'docx', 'epub', 'pdf')
+                      'doc', 'docx', 'xls', 'xlsx', 'xlsm', 'xltx', 'xltm', 'csv',
+                      'html', 'htm', 'epub', 'pdf')
 
 # 接口协议选项：(配置值, 界面显示名)
 _API_PROTOCOLS = [
@@ -367,15 +368,16 @@ class ConverterApp:
         ).pack(anchor="w")
 
         # 指定类型勾选（仅上一项选中时可勾选）
-        type_row = ttk.Frame(frm)
-        type_row.pack(anchor="w", padx=(pad * 3, 0))
+        type_grid = ttk.Frame(frm)
+        type_grid.pack(anchor="w", padx=(pad * 3, 0))
         self._type_vars = {}
         self._type_buttons = []
-        for t in _FOLDER_FILE_TYPES:
+        for index, t in enumerate(_FOLDER_FILE_TYPES):
             var = tk.BooleanVar(value=t in self.config.folder_file_types)
             btn = ttk.Checkbutton(
-                type_row, text=t, variable=var, command=self._save_config)
-            btn.pack(side="left", padx=(0, pad))
+                type_grid, text=t, variable=var, command=self._save_config)
+            btn.grid(row=index // 6, column=index % 6,
+                     sticky="w", padx=(0, pad), pady=2)
             self._type_vars[t] = var
             self._type_buttons.append(btn)
         self._update_type_state()
@@ -443,7 +445,7 @@ class ConverterApp:
             state="readonly", width=12,
         )
         cb.pack(side="left", padx=(pad, 0))
-        ttk.Label(frm, text="（仅对 txt 生效）", foreground="gray").pack(
+        ttk.Label(frm, text="（对 TXT、CSV、HTML 生效）", foreground="gray").pack(
             side="left", padx=(pad, 0))
 
         # Word 文档选项
@@ -505,11 +507,16 @@ class ConverterApp:
                 # 任何文件；"所有文件" 用 "*"（Unix 上 "*.*" 匹配不到无
                 # 扩展名的文件）
                 ("所有支持的文件", ("*.txt", "*.md", "*.srt", "*.ass", "*.ssa",
-                                  "*.lrc", "*.doc", "*.docx", "*.epub", "*.pdf")),
+                                  "*.lrc", "*.doc", "*.docx", "*.xls", "*.xlsx",
+                                  "*.xlsm", "*.xltx", "*.xltm", "*.csv", "*.html",
+                                  "*.htm", "*.epub", "*.pdf")),
                 ("文本文件", "*.txt"),
                 ("Markdown 文件", "*.md"),
                 ("字幕文件", ("*.srt", "*.ass", "*.ssa", "*.lrc")),
                 ("Word 文档", ("*.doc", "*.docx")),
+                ("Excel/CSV 文件", ("*.xls", "*.xlsx", "*.xlsm", "*.xltx",
+                                    "*.xltm", "*.csv")),
+                ("HTML 文件", ("*.html", "*.htm")),
                 ("EPUB 电子书", "*.epub"),
                 ("PDF 文件", "*.pdf"),
                 ("所有文件", "*"),
@@ -590,17 +597,13 @@ class ConverterApp:
 
     @staticmethod
     def _predict_output_name(input_file: Path, keep_name: bool = False) -> str:
-        # 与各转换器的输出命名规则保持一致；.doc 的输出为 convert_<原名>.docx
-        if keep_name:
-            # 开启“文件名与原文件名一致”时保留原名；.doc 输出为 docx 格式，
-            # 追加扩展名（a.doc → a.doc.docx），与 convert_ 前缀模式一致，
-            # 避免与同文件夹 a.docx 的输出互相覆盖
-            if input_file.suffix.lower() == '.doc':
-                return input_file.name + '.docx'
-            return input_file.name
-        if input_file.suffix.lower() == '.doc':
-            return f"convert_{input_file.name}.docx"
-        return f"convert_{input_file.name}"
+        # DOC/XLS 追加新扩展名，避免与同名 DOCX/XLSX 系列文件的输出冲突。
+        suffix = input_file.suffix.lower()
+        if suffix in ('.doc', '.xls'):
+            new_suffix = '.docx' if suffix == '.doc' else '.xlsm'
+            prefix = '' if keep_name else 'convert_'
+            return f"{prefix}{input_file.name}{new_suffix}"
+        return input_file.name if keep_name else f"convert_{input_file.name}"
 
     @staticmethod
     def _keep_original_name(input_file: Path, output_file: Path, log):
@@ -830,6 +833,37 @@ class ConverterApp:
             from text_converter import convert_lrc_file
             result = convert_lrc_file(
                 str(input_path), str(output_dir), direction, self.converter,
+                log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+            )
+        elif ext == '.xls':
+            from excel_converter import convert_excel_file, convert_xls_to_xlsm
+            tmp_dir = tempfile.mkdtemp(prefix="llmcc_excel_")
+            try:
+                xlsm_path = convert_xls_to_xlsm(
+                    str(input_path), tmp_dir,
+                    log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+                )
+                if xlsm_path:
+                    result = convert_excel_file(
+                        xlsm_path, str(output_dir), direction, self.converter,
+                        log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+                    )
+                else:
+                    result = False
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        elif ext in ('.xlsx', '.xlsm', '.xltx', '.xltm', '.csv'):
+            from excel_converter import convert_excel_file
+            result = convert_excel_file(
+                str(input_path), str(output_dir), direction, self.converter,
+                force_encoding=force_enc,
+                log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+            )
+        elif ext in ('.html', '.htm'):
+            from html_converter import convert_html_file
+            result = convert_html_file(
+                str(input_path), str(output_dir), direction, self.converter,
+                force_encoding=force_enc,
                 log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
             )
         elif ext == '.doc':

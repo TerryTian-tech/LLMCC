@@ -27,7 +27,8 @@ class Config:
     convert_footnotes: bool = True
     folder_scan_mode: str = "all"  # "all"=全部支持的类型，"selected"=仅指定类型
     folder_file_types: list = field(default_factory=lambda: [
-        "txt", "md", "srt", "ass", "ssa", "lrc", "doc", "docx", "epub", "pdf"])
+        "txt", "md", "srt", "ass", "ssa", "lrc", "doc", "docx",
+        "xls", "xlsx", "xlsm", "xltx", "xltm", "csv", "html", "htm", "epub", "pdf"])
     keep_output_name: bool = False
 
     def __post_init__(self):

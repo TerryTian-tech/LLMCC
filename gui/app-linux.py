@@ -1,7 +1,7 @@
 # Linux 兼容版本：与 gui/app.py 逻辑一致，但移除了仅限 Windows 的
-# DOC（Word/WPS COM）转换入口，文件对话框与文件夹批量转换不再列出
-# .doc；DOCX / TXT / 字幕 / EPUB / PDF 均保留。构建 Linux 版本时以本
-# 文件内容替换 gui/app.py（导入名保持 gui.app 不变）。
+# DOC（Word/WPS COM）与 XLS（Excel/WPS COM）转换入口，文件对话框与文件夹
+# 批量转换不再列出 .doc/.xls；DOCX、Excel/CSV、HTML、TXT、字幕、EPUB、PDF
+# 均保留。构建 Linux 版本时以本文件内容替换 gui/app.py（导入名保持 gui.app 不变）。
 """tkinter 图形界面 — 左右布局 + 选项卡。"""
 import ctypes
 import logging
@@ -39,7 +39,8 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 # 文件夹批量转换支持的文件类型（设置页类型勾选、文件夹扫描与覆盖检查
 # 共用，保持一致）
 _FOLDER_FILE_TYPES = ('txt', 'md', 'srt', 'ass', 'ssa', 'lrc',
-                      'docx', 'epub', 'pdf')
+                      'docx', 'xlsx', 'xlsm', 'xltx', 'xltm', 'csv',
+                      'html', 'htm', 'epub', 'pdf')
 
 # 接口协议选项：(配置值, 界面显示名)
 _API_PROTOCOLS = [
@@ -369,15 +370,16 @@ class ConverterApp:
         ).pack(anchor="w")
 
         # 指定类型勾选（仅上一项选中时可勾选）
-        type_row = ttk.Frame(frm)
-        type_row.pack(anchor="w", padx=(pad * 3, 0))
+        type_grid = ttk.Frame(frm)
+        type_grid.pack(anchor="w", padx=(pad * 3, 0))
         self._type_vars = {}
         self._type_buttons = []
-        for t in _FOLDER_FILE_TYPES:
+        for index, t in enumerate(_FOLDER_FILE_TYPES):
             var = tk.BooleanVar(value=t in self.config.folder_file_types)
             btn = ttk.Checkbutton(
-                type_row, text=t, variable=var, command=self._save_config)
-            btn.pack(side="left", padx=(0, pad))
+                type_grid, text=t, variable=var, command=self._save_config)
+            btn.grid(row=index // 6, column=index % 6,
+                     sticky="w", padx=(0, pad), pady=2)
             self._type_vars[t] = var
             self._type_buttons.append(btn)
         self._update_type_state()
@@ -445,7 +447,7 @@ class ConverterApp:
             state="readonly", width=12,
         )
         cb.pack(side="left", padx=(pad, 0))
-        ttk.Label(frm, text="（仅对 txt 生效）", foreground="gray").pack(
+        ttk.Label(frm, text="（对 TXT、CSV、HTML 生效）", foreground="gray").pack(
             side="left", padx=(pad, 0))
 
         # Word 文档选项
@@ -507,11 +509,15 @@ class ConverterApp:
                 # 任何文件；"所有文件" 用 "*"（Unix 上 "*.*" 匹配不到无
                 # 扩展名的文件）
                 ("所有支持的文件", ("*.txt", "*.md", "*.srt", "*.ass", "*.ssa",
-                                  "*.lrc", "*.docx", "*.epub", "*.pdf")),
+                                  "*.lrc", "*.docx", "*.xlsx", "*.xlsm", "*.xltx",
+                                  "*.xltm", "*.csv", "*.html", "*.htm", "*.epub",
+                                  "*.pdf")),
                 ("文本文件", "*.txt"),
                 ("Markdown 文件", "*.md"),
                 ("字幕文件", ("*.srt", "*.ass", "*.ssa", "*.lrc")),
                 ("Word 文档", ("*.docx",)),
+                ("Excel/CSV 文件", ("*.xlsx", "*.xlsm", "*.xltx", "*.xltm", "*.csv")),
+                ("HTML 文件", ("*.html", "*.htm")),
                 ("EPUB 电子书", "*.epub"),
                 ("PDF 文件", "*.pdf"),
                 ("所有文件", "*"),
@@ -826,6 +832,20 @@ class ConverterApp:
             from text_converter import convert_lrc_file
             result = convert_lrc_file(
                 str(input_path), str(output_dir), direction, self.converter,
+                log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+            )
+        elif ext in ('.xlsx', '.xlsm', '.xltx', '.xltm', '.csv'):
+            from excel_converter import convert_excel_file
+            result = convert_excel_file(
+                str(input_path), str(output_dir), direction, self.converter,
+                force_encoding=force_enc,
+                log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
+            )
+        elif ext in ('.html', '.htm'):
+            from html_converter import convert_html_file
+            result = convert_html_file(
+                str(input_path), str(output_dir), direction, self.converter,
+                force_encoding=force_enc,
                 log_callback=log, is_cancelled_callback=self._cancel_event.is_set,
             )
         elif ext == '.docx':
