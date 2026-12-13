@@ -29,10 +29,19 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class AmbiguityItem:
-    """一个歧义字的上下文信息。"""
+    """一个歧义字的上下文信息。
+
+    offset 为待判断字在 context 中的下标；context 里同一个字出现多次时
+    靠它指明是哪一个，-1 表示未提供。
+    """
     context: str
     char: str
     candidates: List[str]
+    offset: int = -1
+
+
+# 上下文中同字多次出现时，用这对符号标出待判断的那一个
+_MARK_OPEN, _MARK_CLOSE = "⟦", "⟧"
 
 
 class AIClient:
@@ -51,25 +60,44 @@ class AIClient:
             task = "繁体字应转换为哪个简体字"
 
         items_desc = []
+        marked = False
         for i, item in enumerate(items, 1):
+            context = item.context
+            pos = item.offset
+            if (
+                context.count(item.char) > 1
+                and 0 <= pos < len(context)
+                and context[pos] == item.char
+            ):
+                context = (
+                    context[:pos] + _MARK_OPEN + item.char + _MARK_CLOSE
+                    + context[pos + 1:]
+                )
+                marked = True
             items_desc.append(
                 '  {"id": %d, "context": %s, '
                 '"char": %s, '
                 '"candidates": %s}'
                 % (
                     i,
-                    json_mod.dumps(item.context, ensure_ascii=False),
+                    json_mod.dumps(context, ensure_ascii=False),
                     json_mod.dumps(item.char, ensure_ascii=False),
                     json_mod.dumps(item.candidates, ensure_ascii=False),
                 )
             )
         items_block = ",\n".join(items_desc)
+        mark_note = (
+            f"部分 context 中待判断的字出现了多次，用 {_MARK_OPEN}{_MARK_CLOSE} "
+            f"括起的那一个才是待判断的字，只判断这一个；"
+            f"{_MARK_OPEN}{_MARK_CLOSE} 是标记符号，不属于原文。\n"
+            if marked else ""
+        )
 
         return (
             f"你是一名专业的中文繁简转换助手。根据每个歧义字的上下文，"
             f"从候选列表中选择正确的字。\n\n"
             f"任务：判断下列{task}。\n"
-            f"待判断项：\n[\n{items_block}\n]\n\n"
+            f"待判断项：\n[\n{items_block}\n]\n{mark_note}\n"
             f"你必须为上面 {len(items)} 项中的每一项都返回结果，不得省略任何一项。\n"
             f"严格按以下 JSON 格式返回，不要包含任何其他文字：\n"
             f'{{"results": [{{"id": 1, "char": "X"}}, ...]}}\n\n'
@@ -176,8 +204,8 @@ class AIClient:
         Returns:
             与 items 等长的列表；None 表示该项未能可靠解析（调用方应
             使用候选字 fallback，且不得写入缓存）。当 fallback_on_error
-            为 False 时失败直接抛出异常（用户取消除外，取消始终返回
-            全 None 列表）。
+            为 False 时失败直接抛出异常（用户取消除外：取消不抛异常，
+            尚未取得结果的项为 None）。
 
         Args:
             quality_mode: True 时解析不完整会重试剩余项；False 时直接 fallback。
@@ -195,7 +223,8 @@ class AIClient:
 
         max_retries = self.config.retry_count
         timeout = self.config.api_timeout
-        quality_retried = False
+        result = None
+        missing = []
         for attempt in range(max_retries):
             if is_cancelled_callback and is_cancelled_callback():
                 logger.info("已取消，停止 API 请求")
@@ -211,23 +240,7 @@ class AIClient:
                     raise ValueError("API 返回空内容")
 
                 result, missing = self._parse_response(content_text, items)
-                # 质量模式：不完整时重试剩余项（最多一次，独立于网络重试）
-                if quality_mode and missing and not quality_retried:
-                    quality_retried = True
-                    logger.info(
-                        "JSON 解析不完整 (%d/%d)，重试剩余 %d 项",
-                        len(items) - len(missing), len(items), len(missing),
-                    )
-                    retry_items = [items[i] for i in missing]
-                    retry_result = self._resolve_small_batch(
-                        retry_items, direction, timeout,
-                        include_json_format=format_key in droppable,
-                    )
-                    for j, idx in enumerate(missing):
-                        result[idx] = retry_result[j]
-                    return result
-
-                return result
+                break
             except Exception as e:
                 logger.warning(
                     "API 调用失败 (第 %d/%d 次): %s", attempt + 1, max_retries, e
@@ -261,17 +274,39 @@ class AIClient:
                 else:
                     raise
 
+        # 质量模式：不完整时补请求剩余项（一次，独立于上面的网络重试）。
+        # 放在重试循环之外：补请求失败不应被当作主请求失败再重试，
+        # 也不应绕过取消与 on_api_error="abort"
+        if quality_mode and missing:
+            if is_cancelled_callback and is_cancelled_callback():
+                logger.info("已取消，不再补请求未解析项")
+                return result
+            logger.info(
+                "JSON 解析不完整 (%d/%d)，重试剩余 %d 项",
+                len(items) - len(missing), len(items), len(missing),
+            )
+            retry_result = self._resolve_small_batch(
+                [items[i] for i in missing], direction, timeout,
+                include_json_format=format_key in droppable,
+                fallback_on_error=fallback_on_error,
+            )
+            for j, idx in enumerate(missing):
+                result[idx] = retry_result[j]
+        return result
+
     def _resolve_small_batch(
         self,
         items: List[AmbiguityItem],
         direction: str,
         timeout: int,
         include_json_format: bool = True,
+        fallback_on_error: bool = True,
     ) -> List[Optional[str]]:
-        """对少量剩余项发起单独请求（不重试，失败即 fallback）。
+        """对少量剩余项发起单独请求（不重试）。
 
         返回值中 None 表示该项未能可靠解析。include_json_format 为 False
-        时沿用主请求已降级的状态（不携带 JSON 格式参数）。
+        时沿用主请求已降级的状态（不携带 JSON 格式参数）。请求失败时
+        fallback_on_error 为 True 返回全 None，否则抛出异常。
         """
         try:
             prompt = self._build_prompt_json(items, direction)
@@ -283,7 +318,10 @@ class AIClient:
             content_text = self._extract_content(resp.json())
             result, _ = self._parse_response(content_text, items)
             return result
-        except Exception:
+        except Exception as e:
+            logger.warning("补请求失败: %s", e)
+            if not fallback_on_error:
+                raise
             return [None] * len(items)
 
     # ── 响应解析 ─────────────────────────────────────────

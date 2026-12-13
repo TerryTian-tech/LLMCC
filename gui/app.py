@@ -685,11 +685,14 @@ class ConverterApp:
         else:
             candidates, _skipped = self._collect_folder_files(
                 input_path, scan_types, output_dir)
-            outputs = [
-                self._file_output_dir(input_path, f, output_dir)
-                / self._predict_output_name(f, keep_names)
-                for f in candidates
-            ]
+            outputs = []
+            for f in candidates:
+                out_dir = self._file_output_dir(input_path, f, output_dir)
+                outputs.append(out_dir / self._predict_output_name(f, keep_names))
+                if keep_names:
+                    # 保留原名时转换器仍先写出 convert_ 前缀的文件再改名，
+                    # 已存在的同名文件同样会被覆盖并移走
+                    outputs.append(out_dir / self._predict_output_name(f, False))
         return [p for p in outputs if p.exists()]
 
     def _start_convert(self):
@@ -703,6 +706,10 @@ class ConverterApp:
             cancel_event=self._cancel_event,
         )
 
+        # 空字符串构造出的 Path 是当前工作目录，能通过下面的存在性检查
+        if not self.input_var.get().strip():
+            messagebox.showerror("错误", "请选择输入文件或文件夹")
+            return
         input_path = Path(self.input_var.get())
         output_dir = Path(self.output_var.get()) if self.output_var.get() else None
         direction = self.direction_var.get()
